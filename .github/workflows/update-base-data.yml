@@ -4,17 +4,34 @@ on:
   schedule:
     - cron: '37 9 * * 0'
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/update-base-data.yml'
+      - 'scripts/publish-base-release.mjs'
+      - 'tests/publish-base-release.test.mjs'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: update-aviation-base-data
-  cancel-in-progress: true
+  group: update-aviation-base-data-${{ github.event_name == 'pull_request' && github.ref || 'publisher' }}
+  cancel-in-progress: false
 
 jobs:
+  test-publisher:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: node --test tests/publish-base-release.test.mjs
   update:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -68,7 +85,9 @@ jobs:
           gh release upload aviation-base-data "$candidate" --clobber
           release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/aviation-base-data" --jq .id)
           assets=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets" --paginate --slurp | jq 'add')
-          candidate_id=$(jq -r --arg name "$candidate" 'map(select(.name == $name)) | first | .id // empty' <<<"$assets")
+          candidate_size=$(wc -c < "$candidate")
+          candidate_id=$(jq -r --arg name "$candidate" --argjson size "$candidate_size" \
+            'map(select(.name == $name and .state == "uploaded" and .size == $size)) | first | .id // empty' <<<"$assets")
           old_id=$(jq -r 'map(select(.name == "aviation-base-manifest.js")) | first | .id // empty' <<<"$assets")
           test -n "$candidate_id"
           if test -n "$old_id"; then
