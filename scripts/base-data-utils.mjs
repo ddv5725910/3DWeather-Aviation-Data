@@ -9,11 +9,26 @@ export const BASE_DATA_USER_AGENT =
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function retryDelay(response, attempt) {
-  const header = response?.headers?.get?.('retry-after');
-  const seconds = header && Number(header);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(30000, seconds * 1000);
-  return Math.min(10000, 700 * 2 ** attempt);
+const MAX_RETRY_DELAY_MS = 5 * 60 * 1000;
+const DEFAULT_RATE_LIMIT_DELAY_MS = 60 * 1000;
+
+// All FAA layers in one build share this cooldown.
+export function createArcgisCooldown() {
+  return { notBefore:0 };
+}
+
+function retryAfterMs(header, now) {
+  const value = header?.trim();
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  if (!/^[A-Za-z]{3},/.test(value)) return 0;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? Math.max(0, timestamp - now) : 0;
+}
+
+function arcgisCooldownMs(message) {
+  const matches = String(message).matchAll(/\bretry\s+after\s+(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s)\b/gi);
+  return [...matches].reduce((delay, match) => Math.max(delay, Math.ceil(Number(match[1]) * 1000)), 0);
 }
 
 async function fetchWithRetry(url, options, readResponse = response => response) {
@@ -21,34 +36,62 @@ async function fetchWithRetry(url, options, readResponse = response => response)
   const timeoutMs = Math.max(1000, options.timeoutMs || 30000);
   const fetchImpl = options.fetchImpl || fetch;
   const sleep = options.sleep || wait;
+  const now = options.now || Date.now;
+  const cooldown = options.cooldown || createArcgisCooldown();
   let lastError;
   let attemptsUsed = 0;
   for (let attempt = 0; attempt < attempts; attempt++) {
+    let remaining;
+    // A different worker can extend the cooldown while this worker is asleep.
+    while ((remaining = cooldown.notBefore - now()) > 0 && remaining <= MAX_RETRY_DELAY_MS)
+      await sleep(remaining);
+    if (remaining > MAX_RETRY_DELAY_MS) {
+      lastError = new Error('Rate-limit cooldown exceeds the five-minute wait budget; not sending another request', { cause:lastError });
+      break;
+    }
+
     attemptsUsed++;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     let response;
+    let delay = 0;
+    let rateLimited = false;
     try {
       response = await fetchImpl(url, {
         headers:{ 'User-Agent':BASE_DATA_USER_AGENT, ...(options.headers || {}) },
         signal:controller.signal
       });
       if (!response.ok) {
-        const error = new Error(`HTTP ${response.status}: ${url}`);
+        const error = new Error('HTTP ' + response.status + ': ' + url);
         error.retryable = RETRYABLE_STATUS.has(response.status);
+        if (response.status === 429 && options.cooldown) {
+          // A transport-level 429 may also carry ArcGIS's JSON cooldown.
+          const body = await Promise.resolve().then(() => response.json()).catch(() => null);
+          const { message, details } = body?.error || {};
+          error.cooldownMs = arcgisCooldownMs([message, ...(Array.isArray(details) ? details : [])].join(' '));
+        }
         throw error;
       }
-      // Keep body decoding and validation within the same timeout/retry budget.
       return await readResponse(response);
     } catch (error) {
       lastError = error;
+      rateLimited = response?.status === 429 || error?.rateLimited === true;
+      const time = now();
+      const requestedDelay = Math.max(retryAfterMs(response?.headers?.get?.('retry-after'), time), error?.cooldownMs || 0);
+      if (rateLimited)
+        cooldown.notBefore = Math.max(cooldown.notBefore, time + (requestedDelay || DEFAULT_RATE_LIMIT_DELAY_MS));
       if (error?.retryable === false || attempt + 1 >= attempts) break;
-      await sleep(retryDelay(response, attempt));
+      if (requestedDelay > MAX_RETRY_DELAY_MS) {
+        lastError = new Error(error.message + '; requested wait exceeds the five-minute retry budget', { cause:error });
+        break;
+      }
+      delay = requestedDelay || Math.min(10000, 700 * 2 ** attempt);
     } finally {
       clearTimeout(timeout);
     }
+    if (!rateLimited) await sleep(delay);
   }
-  throw new Error(`Unable to download ${options.context || 'base data'} after ${attemptsUsed} attempts: ${lastError?.message || url}`, {
+  throw new Error('Unable to download ' + (options.context || 'base data') + ' after ' + attemptsUsed + ' attempts: ' + (lastError?.message || url), {
     cause:lastError
   });
 }
@@ -74,8 +117,13 @@ function validateArcgisPayload(payload) {
     throw new Error('ArcGIS returned an invalid response');
   if (payload.error != null) {
     const { code, message, details } = payload.error;
-    throw new Error(`ArcGIS error ${code ?? 'unknown'}: ${message || 'Unknown error'}${
+    const error = new Error(`ArcGIS error ${code ?? 'unknown'}: ${message || 'Unknown error'}${
       Array.isArray(details) && details.length ? ` (${details.join('; ')})` : ''}`);
+    if (Number(code) === 429) {
+      error.rateLimited = true;
+      error.cooldownMs = arcgisCooldownMs(error.message);
+    }
+    throw error;
   }
 }
 
@@ -85,7 +133,8 @@ export async function arcgisFeatures(service, options = {}) {
   const countParams = new URLSearchParams({ where, returnCountOnly:'true', f:'json' });
   const fetchOptions = {
     timeoutMs:options.timeoutMs || 60000, attempts:options.attempts || 4,
-    fetchImpl:options.fetchImpl, sleep:options.sleep
+    fetchImpl:options.fetchImpl, sleep:options.sleep, now:options.now,
+    cooldown:options.cooldown || createArcgisCooldown()
   };
   const { count } = await fetchJson(`${endpoint}?${countParams}`, {
     ...fetchOptions,
