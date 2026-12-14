@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import polygonClipping from 'polygon-clipping';
 import {
   arcgisFeatures,
+  createArcgisCooldown,
   featureBounds,
   regionKeysForBounds,
   writeJson
@@ -217,7 +218,9 @@ function writeRegions(prefix, regions, step) {
 }
 
 export async function buildFaaBase(options = {}) {
-  const query = options.arcgisFeaturesImpl || arcgisFeatures;
+  const fetchFeatures = options.arcgisFeaturesImpl || arcgisFeatures;
+  const cooldown = createArcgisCooldown();
+  const query = (service, params) => fetchFeatures(service, { ...params, cooldown });
   mkdirSync(OUTPUT, { recursive:true });
   for (const name of readdirSync(OUTPUT))
     if (/^(?:airspace|airport-map)-.+\.json$/.test(name)) unlinkSync(resolve(OUTPUT, name));

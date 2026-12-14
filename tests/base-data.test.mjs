@@ -4,6 +4,7 @@ import vm from 'node:vm';
 
 import {
   arcgisFeatures,
+  createArcgisCooldown,
   featureBounds,
   fetchJson,
   parseCsv,
@@ -80,6 +81,101 @@ for (const [name, invalidResponse] of invalidPageResponses) {
     assert.deepEqual(mock.delays, [name === 'HTTP 503' ? 2000 : 700]);
   });
 }
+
+
+test('ArcGIS HTTP 200 with a JSON 429 waits the requested 60 seconds, not 700 ms', async () => {
+  let time = 0, pages = 0;
+  const delays = [];
+  const rows = await arcgisFeatures('Class_Airspace', {
+    now:() => time,
+    sleep:async ms => { delays.push(ms); time += ms; },
+    fetchImpl:async url => {
+      if (new URL(url).searchParams.has('returnCountOnly')) return Response.json({ count:1 });
+      if (++pages === 1) return Response.json({ error:{
+        code:429, message:'Unable to perform query. Too many requests.',
+        details:['API calls quota exceeded (6223 request units)! maximum allowed request units (6000) per Minute. Retry after 60 sec.']
+      } });
+      assert.equal(time, 60000);
+      return Response.json({ features:sourceFeatures(0, 1) });
+    }
+  });
+  assert.equal(rows.length, 1);
+  assert.deepEqual(delays, [60000]);
+});
+
+test('HTTP 429 honors delta-seconds and HTTP-date Retry-After without the old 30-second cap', async t => {
+  const start = Date.UTC(2026, 11, 14);
+  for (const header of ['60', new Date(start + 60000).toUTCString()]) await t.test(header, async () => {
+    let time = start, calls = 0;
+    const delays = [];
+    await arcgisFeatures('US_Airport', {
+      now:() => time,
+      sleep:async ms => { delays.push(ms); time += ms; },
+      fetchImpl:async () => {
+        if (++calls === 1) return new Response('Rate limited', { status:429, headers:{ 'Retry-After':header } });
+        assert.equal(time, start + 60000);
+        return Response.json({ count:0 });
+      }
+    });
+    assert.deepEqual(delays, [60000]);
+  });
+});
+
+test('FAA workers share the longest explicit cooldown across layers', async () => {
+  let time = 0, signalSleep, calls = 0;
+  const waiting = new Promise(resolve => { signalSleep = resolve; });
+  const sleepers = [], requestTimes = [];
+  const options = {
+    now:() => time,
+    cooldown:createArcgisCooldown(),
+    sleep:ms => new Promise(resolve => { sleepers.push({ ms, resolve }); signalSleep(); }),
+    fetchImpl:async () => {
+      requestTimes.push(time);
+      if (++calls === 1) return Response.json(
+        { error:{ code:429, details:['Retry after 60 sec.'] } },
+        { status:429, headers:{ 'Retry-After':'10' } }
+      );
+      return Response.json({ count:0 });
+    }
+  };
+  const classAirspace = arcgisFeatures('Class_Airspace', options);
+  await waiting;
+  const specialUse = arcgisFeatures('Special_Use_Airspace', options);
+  assert.deepEqual(requestTimes, [0]);
+  assert.deepEqual(sleepers.map(sleeper => sleeper.ms), [60000, 60000]);
+  time = 60000;
+  sleepers.forEach(sleeper => sleeper.resolve());
+  assert.deepEqual(await Promise.all([classAirspace, specialUse]), [[], []]);
+  assert.deepEqual(requestTimes, [0, 60000, 60000]);
+});
+
+test('FAA retries a headerless 429 no sooner than 60 seconds and fails closed on exhaustion', async () => {
+  let time = 0;
+  const requestTimes = [];
+  await assert.rejects(arcgisFeatures('Class_Airspace', {
+    attempts:3,
+    now:() => time,
+    sleep:async ms => { time += ms; },
+    fetchImpl:async url => {
+      if (new URL(url).searchParams.has('returnCountOnly')) return Response.json({ count:1 });
+      requestTimes.push(time);
+      return Response.json({ error:{ code:429, message:'Too many requests' } });
+    }
+  }), /Class_Airspace page at offset 0 after 3 attempts: ArcGIS error 429/);
+  assert.deepEqual(requestTimes, [0, 60000, 120000]);
+});
+
+test('FAA fails closed instead of retrying before a server wait that exceeds the budget', async () => {
+  let calls = 0;
+  await assert.rejects(arcgisFeatures('Class_Airspace', {
+    fetchImpl:async () => {
+      calls++;
+      return new Response(null, { status:429, headers:{ 'Retry-After':'900' } });
+    },
+    sleep:async () => assert.fail('must not wait or retry beyond the budget')
+  }), /requested wait exceeds the five-minute retry budget/);
+  assert.equal(calls, 1);
+});
 
 test('FAA pagination retries a short final page but allows its expected remainder', async () => {
   const mock = mockArcgis(5, ({ offset, attempt }) => Response.json({
